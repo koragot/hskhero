@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>คัดตัวจีน · HSK Practice Sheet Generator</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --paper: #fafaf6;
+    --ink: #1a1a1a;
+    --ink-soft: #4a4a4a;
+    --grid: #646464;
+    --grid-soft: #b8b8b6;
+    --seal: #b83828;
+    --rule: #2a2a2a;
+  }
+  html, body { background: #ecebe5; }
+  body { font-family: 'Noto Sans Thai', system-ui, sans-serif; color: var(--ink); }
+  .mono { font-family: 'IBM Plex Mono', ui-monospace, monospace; }
+  /* A4 page in screen mm */
+  .page {
+    width: 210mm;
+    height: 297mm;
+    background: var(--paper);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.05), 0 8px 24px rgba(0,0,0,0.08);
+    padding: 16mm 15mm;
+    box-sizing: border-box;
+    color: var(--ink);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .page-title-rule { border-bottom: 1.5px solid var(--rule); }
+  /* Scrollbar */
+  .scroll-area::-webkit-scrollbar { width: 10px; }
+  .scroll-area::-webkit-scrollbar-thumb { background: #cfcec8; border-radius: 5px; }
+  .scroll-area::-webkit-scrollbar-track { background: transparent; }
+  input, textarea, select { font-family: inherit; }
+  .field-label { font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-soft); }
+  /* Faint paper texture */
+  .page::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image: radial-gradient(rgba(0,0,0,0.015) 1px, transparent 1px);
+    background-size: 3px 3px;
+  }
+  .page { position: relative; }
+  .seal-mark {
+    color: var(--seal);
+    border: 1.5px solid var(--seal);
+    padding: 2px 6px;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    display: inline-block;
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+// =====================================================
+// Stroke data fetching with in-memory cache
+// =====================================================
+const strokeCache = {};
+const fetchStrokeData = async (ch) => {
+  if (!ch) return null;
+  if (strokeCache[ch] !== undefined) return strokeCache[ch];
+  // Try multiple CDN sources for resilience
+  const urls = [
+    `https://cdn.jsdelivr.net/npm/hanzi-writer-data@2.0/${encodeURIComponent(ch)}.json`,
+    `https://unpkg.com/hanzi-writer-data@2.0/${encodeURIComponent(ch)}.json`,
+  ];
+  for (const url of urls) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) {
+        const data = await r.json();
+        strokeCache[ch] = data;
+        return data;
+      }
+    } catch (e) { /* try next */ }
+  }
+  strokeCache[ch] = null;
+  return null;
+};
+
+// =====================================================
+// 米字格 grid cell (SVG, sized in mm)
+// =====================================================
+const MiZiGe = ({ sizeMm = 18, children, borderColor = '#666' }) => (
+  <svg
+    width={`${sizeMm}mm`}
+    height={`${sizeMm}mm`}
+    viewBox="0 0 100 100"
+    style={{ display: 'block', overflow: 'visible' }}
+  >
+    {/* outer border */}
+    <rect x="0" y="0" width="100" height="100" fill="none" stroke={borderColor} strokeWidth="1.2" />
+    {/* diagonals */}
+    <line x1="0" y1="0" x2="100" y2="100" stroke="var(--grid)" strokeWidth="0.35" strokeDasharray="2.5,2.5" />
+    <line x1="100" y1="0" x2="0" y2="100" stroke="var(--grid)" strokeWidth="0.35" strokeDasharray="2.5,2.5" />
+    {/* vertical + horizontal center */}
+    <line x1="50" y1="0" x2="50" y2="100" stroke="var(--grid)" strokeWidth="0.4" strokeDasharray="2.5,2.5" />
+    <line x1="0" y1="50" x2="100" y2="50" stroke="var(--grid)" strokeWidth="0.4" strokeDasharray="2.5,2.5" />
+    {children}
+  </svg>
+);
+
+// =====================================================
+// Render a character (or partial strokes) inside a grid
+// Hanzi-writer-data uses 1024x1024 with y-up math coords.
+// Standard transform: translate(0,900) scale(1,-1)
+// =====================================================
+const StrokesInGrid = ({ strokes, upTo = null, highlightLast = false, color = '#111', sizeMm = 18, borderColor = '#666' }) => {
+  if (!strokes || strokes.length === 0) {
+    return <MiZiGe sizeMm={sizeMm} borderColor={borderColor} />;
+  }
+  const n = upTo === null ? strokes.length : Math.min(upTo, strokes.length);
+  // Inset character a bit from grid border
+  const inset = 8; // % of 100
+  return (
+    <MiZiGe sizeMm={sizeMm} borderColor={borderColor}>
+      <svg
+        x={inset}
+        y={inset}
+        width={100 - 2 * inset}
+        height={100 - 2 * inset}
+        viewBox="0 0 1024 1024"
+        style={{ overflow: 'visible' }}
+      >
+        <g transform="translate(0, 900) scale(1, -1)">
+          {strokes.slice(0, n).map((d, i) => (
+            <path
+              key={i}
+              d={d}
+              fill={highlightLast && i === n - 1 ? 'var(--seal)' : color}
+            />
+          ))}
+        </g>
+      </svg>
+    </MiZiGe>
+  );
+};
+
+// =====================================================
+// Big character display (no grid background, just the character)
+// =====================================================
+const BigChar = ({ strokes, fallback = '', sizeMm = 32 }) => {
+  if (!strokes || strokes.length === 0) {
+    return (
+      <div
+        style={{
+          width: `${sizeMm}mm`,
+          height: `${sizeMm}mm`,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: `${sizeMm * 0.85}mm`,
+          fontFamily: '"Noto Serif SC", "Source Han Serif SC", serif',
+          color: 'var(--ink)',
+          lineHeight: 1,
+        }}
+      >
+        {fallback}
+      </div>
+    );
+  }
+  return (
+    <svg
+      width={`${sizeMm}mm`}
+      height={`${sizeMm}mm`}
+      viewBox="0 0 1024 1024"
+      style={{ display: 'block' }}
+    >
+      <g transform="translate(0, 900) scale(1, -1)">
+        {strokes.map((d, i) => (
+          <path key={i} d={d} fill="var(--ink)" />
+        ))}
+      </g>
+    </svg>
+  );
+};
+
+// =====================================================
+// A single A4 practice page for one character
+// =====================================================
+// =====================================================
+// Word breadcrumb: shows the full word with the active char emphasized
+//   毕 [业]  ·  2/2
+// =====================================================
+const WordBreadcrumb = ({ word, activeIndex }) => {
+  if (!word || word.length <= 1) return null;
+  return (
+    <div className="text-sm text-[color:var(--ink-soft)] mt-2 flex items-center gap-2">
+      <span className="mono text-[10px] uppercase tracking-wider">from</span>
+      <span style={{ fontFamily: '"Noto Serif SC", serif', fontSize: '15px' }}>
+        {[...word].map((c, i) => (
+          <span
+            key={i}
+            style={{
+              fontWeight: i === activeIndex ? 700 : 400,
+              color: i === activeIndex ? 'var(--ink)' : 'var(--ink-soft)',
+              textDecoration: i === activeIndex ? 'underline' : 'none',
+              textUnderlineOffset: '3px',
+              marginRight: '4px',
+            }}
+          >
+            {c}
+          </span>
+        ))}
+      </span>
+      <span className="mono text-[11px] text-[color:var(--ink-soft)]">
+        · ตัวที่ {activeIndex + 1}/{word.length}
+      </span>
+    </div>
+  );
+};
+
+// =====================================================
+// One section for a single character (stroke order + practice grid)
+// Used inside PracticePage; word-mode stacks multiple of these.
+// =====================================================
+const CharSection = ({
+  char,
+  strokeData,
+  rows,
+  cols,
+  traceRows,
+  boxSize,
+  usableWidthMm,
+  showCharLabel = false,
+}) => {
+  const strokes = strokeData?.strokes;
+  const traceCount = Math.min(traceRows, rows) * cols;
+
+  return (
+    <div className="mt-5">
+      {/* Stroke order */}
+      {strokes && strokes.length > 0 && (
+        <div className="mb-4">
+          <div className="flex items-baseline justify-between mb-2">
+            <div className="text-sm font-medium flex items-center gap-2">
+              {showCharLabel && (
+                <span
+                  style={{ fontFamily: '"Noto Serif SC", serif', fontWeight: 600 }}
+                  className="text-base"
+                >
+                  {char}
+                </span>
+              )}
+              <span>ลำดับขีด</span>
+            </div>
+            <div className="text-xs text-[color:var(--ink-soft)] mono">
+              {strokes.length} ขีด · ขีดใหม่สีแดง
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-[2px]">
+            {strokes.map((_, i) => (
+              <StrokesInGrid
+                key={i}
+                strokes={strokes}
+                upTo={i + 1}
+                highlightLast
+                sizeMm={14}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Practice grid */}
+      <div>
+        <div className="flex items-baseline justify-between mb-2">
+          <div className="text-sm font-medium flex items-center gap-2">
+            {showCharLabel && (
+              <span
+                style={{ fontFamily: '"Noto Serif SC", serif', fontWeight: 600 }}
+                className="text-base"
+              >
+                {char}
+              </span>
+            )}
+            <span>ฝึกคัด</span>
+          </div>
+          <div className="text-xs text-[color:var(--ink-soft)] mono">
+            {cols} × {rows} · trace {traceRows}
+          </div>
+        </div>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: `repeat(${cols}, ${boxSize}mm)`,
+            gap: 0,
+            width: `${usableWidthMm}mm`,
+          }}
+        >
+          {Array.from({ length: rows * cols }, (_, i) => {
+            const isTrace = i < traceCount;
+            return (
+              <StrokesInGrid
+                key={i}
+                strokes={isTrace ? strokes : null}
+                color="#bdbdb8"
+                sizeMm={boxSize}
+              />
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// =====================================================
+// A single A4 practice page
+// page: { chars: [...], word, activeIndex, pinyin, meaning }
+// =====================================================
+const PracticePage = ({ index, total, page, strokeMap, rows, cols, traceRows }) => {
+  const { chars, word, activeIndex, pinyin, meaning } = page;
+  const N = chars.length;
+  const isMultiCharPage = N > 1;
+
+  // ===== A4 fit calculation =====
+  // A4 usable = 265mm height after 16mm top/bottom margins
+  // Header + breadcrumb + divider ≈ 45mm
+  // Footer ≈ 12mm
+  // Per char section overhead (label + stroke-order row + gaps) ≈ 32mm
+  // → Available for grids = 265 - 45 - 12 - N × 32
+  const usableWidthMm = 180;
+  const availableGridHeight = 265 - 45 - 12 - N * 32; // mm available for all practice grids combined
+  const maxBoxByWidth = usableWidthMm / cols;
+  const maxBoxByHeight =
+    availableGridHeight > 0 ? availableGridHeight / (rows * N) : 1;
+  const boxSize = +Math.max(2, Math.min(maxBoxByWidth, maxBoxByHeight)).toFixed(3);
+  const actualGridWidthMm = +(boxSize * cols).toFixed(3);
+
+  // Header big character size: scale down if many chars
+  const headerCharSize = isMultiCharPage ? Math.max(18, 36 - N * 4) : 36;
+
+  const strokeSummary = chars
+    .map((c) => strokeMap[c]?.strokes?.length || '?')
+    .join(' + ');
+
+  return (
+    <div className="page mx-auto mb-6" data-practice-page>
+      {/* ============== Header ============== */}
+      <div className="flex items-start justify-between page-title-rule pb-2">
+        <div className="flex items-center gap-2">
+          <span className="seal-mark mono">汉字 · HSK</span>
+          <span className="text-xs text-[color:var(--ink-soft)] mono">
+            {String(index + 1).padStart(2, '0')} / {String(total).padStart(2, '0')}
+          </span>
+        </div>
+        <div className="text-xs text-[color:var(--ink-soft)] mono">{strokeSummary} ขีด</div>
+      </div>
+
+      {/* ============== Hero ============== */}
+      <div className="flex items-end gap-6 mt-4 pb-4 border-b border-[color:var(--rule)]">
+        <div className="flex items-end gap-1">
+          {chars.map((c, i) => (
+            <BigChar
+              key={i}
+              strokes={strokeMap[c]?.strokes}
+              fallback={c}
+              sizeMm={headerCharSize}
+            />
+          ))}
+        </div>
+        <div className="flex-1 pb-1">
+          <div className="flex items-baseline gap-3">
+            <div className="text-3xl font-medium" style={{ letterSpacing: '0.02em' }}>
+              {pinyin || '—'}
+            </div>
+            <div className="text-xs text-[color:var(--ink-soft)] mono uppercase tracking-wider">
+              pinyin
+            </div>
+          </div>
+          <div className="mt-2 text-xl text-[color:var(--ink)]">{meaning || '—'}</div>
+          {/* Breadcrumb only in char-mode for chars from a multi-char word */}
+          {!isMultiCharPage && word && word.length > 1 && activeIndex !== null && (
+            <WordBreadcrumb word={word} activeIndex={activeIndex} />
+          )}
+        </div>
+      </div>
+
+      {/* ============== Char sections ============== */}
+      {chars.map((c, i) => (
+        <CharSection
+          key={i}
+          char={c}
+          strokeData={strokeMap[c]}
+          rows={rows}
+          cols={cols}
+          traceRows={traceRows}
+          boxSize={boxSize}
+          usableWidthMm={actualGridWidthMm}
+          showCharLabel={isMultiCharPage}
+        />
+      ))}
+
+      {/* ============== Footer ============== */}
+      <div className="mt-6 pt-4 flex justify-between items-end text-[10px] text-[color:var(--ink-soft)] mono uppercase tracking-wider">
+        <div>name __________________</div>
+        <div>date __________________</div>
+      </div>
+    </div>
+  );
+};
+
+// =====================================================
+// Bulk input parser
+// Accepts formats like:
+//   爱 (ài) รัก | 安 (ān) สงบ, ปลอดภัย | 八 (bā) แปด
+//   or one per line. Pinyin in (...) or （...）. Both supported.
+// =====================================================
+const parseBulkInput = (text) => {
+  if (!text || !text.trim()) return { items: [], errors: [] };
+  // Split by | or newline
+  const pieces = text.split(/[|\n]+/).map((s) => s.trim()).filter(Boolean);
+  const items = [];
+  const errors = [];
+  for (const piece of pieces) {
+    // <chars> (pinyin) meaning
+    const m = piece.match(/^([\u4e00-\u9fff]+)\s*[(（]([^)）]+)[)）]\s*(.*)$/);
+    if (m) {
+      items.push({ char: m[1], pinyin: m[2].trim(), meaning: m[3].trim() });
+      continue;
+    }
+    // <chars> pinyin meaning (no parens)
+    const m2 = piece.match(/^([\u4e00-\u9fff]+)\s+(\S+)\s+(.*)$/);
+    if (m2) {
+      items.push({ char: m2[1], pinyin: m2[2].trim(), meaning: m2[3].trim() });
+      continue;
+    }
+    // Just chars on their own
+    const single = piece.match(/^([\u4e00-\u9fff]+)$/);
+    if (single) {
+      items.push({ char: single[1], pinyin: '', meaning: '' });
+      continue;
+    }
+    errors.push(piece);
+  }
+  return { items, errors };
+};
+
+// =====================================================
+// Flatten items into pages, respecting splitMode
+// splitMode: 'char' = one page per individual character (with breadcrumb)
+//            'word' = one page per word (all chars stacked on the page)
+// =====================================================
+const flattenToPages = (items, splitMode) => {
+  const pages = [];
+  for (const item of items) {
+    const chars = [...item.char];
+    if (splitMode === 'char' && chars.length > 1) {
+      chars.forEach((c, i) => {
+        pages.push({
+          chars: [c],
+          word: item.char,
+          activeIndex: i,
+          pinyin: item.pinyin,
+          meaning: item.meaning,
+        });
+      });
+    } else {
+      pages.push({
+        chars,
+        word: item.char,
+        activeIndex: chars.length === 1 ? 0 : null,
+        pinyin: item.pinyin,
+        meaning: item.meaning,
+      });
+    }
+  }
+  return pages;
+};
+
+// =====================================================
+// Main app
+// =====================================================
+// =====================================================
+// Progress overlay shown during PDF generation
+// =====================================================
+const ProgressOverlay = ({ done, total, currentChar, startedAt, onCancel }) => {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(id);
+  }, []);
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const elapsed = (now - startedAt) / 1000;
+  const remaining = done > 0 ? Math.ceil((elapsed / done) * (total - done)) : null;
+
+  return (
+    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div className="bg-[color:var(--paper)] rounded shadow-2xl w-full max-w-md p-7">
+        <div className="flex items-baseline justify-between mb-1">
+          <div className="text-lg font-semibold">กำลังสร้าง PDF</div>
+          <div className="mono text-sm text-[color:var(--ink-soft)]">{pct}%</div>
+        </div>
+        <div className="text-sm text-neutral-600 mb-5">
+          หน้า {Math.min(done + (done < total ? 1 : 0), total)} / {total}
+          {currentChar && (
+            <span className="ml-2">
+              ·{' '}
+              <span style={{ fontFamily: '"Noto Serif SC", serif', fontWeight: 600 }}>
+                {currentChar}
+              </span>
+            </span>
+          )}
+        </div>
+
+        {/* Progress bar */}
+        <div className="h-2.5 bg-neutral-200 rounded-full overflow-hidden mb-1">
+          <div
+            className="h-full bg-[color:var(--ink)] transition-all duration-200 ease-out"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <div className="flex items-baseline justify-between text-xs text-neutral-500 mono mt-2 mb-5">
+          <span>ผ่านไป {Math.round(elapsed)}s</span>
+          {remaining !== null && <span>เหลือ ~{remaining}s</span>}
+        </div>
+
+        {/* Animated dots (so user knows it's alive even if progress is slow) */}
+        <div className="flex items-center gap-2 text-xs text-neutral-500 mb-5">
+          <span className="inline-flex gap-0.5">
+            <span className="w-1.5 h-1.5 bg-neutral-500 rounded-full animate-pulse"></span>
+            <span className="w-1.5 h-1.5 bg-neutral-500 rounded-full animate-pulse" style={{ animationDelay: '150ms' }}></span>
+            <span className="w-1.5 h-1.5 bg-neutral-500 rounded-full animate-pulse" style={{ animationDelay: '300ms' }}></span>
+          </span>
+          <span>อย่าปิดหน้าเว็บนะ</span>
+        </div>
+
+        <button
+          onClick={onCancel}
+          className="w-full py-2 border border-neutral-300 text-sm text-neutral-700 hover:border-red-600 hover:text-red-600 transition-colors"
+        >
+          ยกเลิก
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const DEFAULT_INPUT = `班 (bān) ชั้นเรียน | 毕业 (bì yè) จบการศึกษา | 笔记本 (bǐ jì běn) สมุดโน้ต, แล็ปท็อป | 词典 (cí diǎn) พจนานุกรม | 大学 (dà xué) มหาวิทยาลัย`;
+
+const MAX_ITEMS = 50;
+const MAX_PAGES = 100;
+
+const App = () => {
+  const [rawInput, setRawInput] = useState(DEFAULT_INPUT);
+  const [rows, setRows] = useState(8);
+  const [cols, setCols] = useState(10);
+  const [traceRows, setTraceRows] = useState(1);
+  const [splitMode, setSplitMode] = useState('char'); // 'char' | 'word'
+  const [strokeMap, setStrokeMap] = useState({});
+  const [loadingChars, setLoadingChars] = useState(new Set());
+  const [generating, setGenerating] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0, currentChar: '', startedAt: 0 });
+  const cancelRef = useRef(false);
+
+  const parsed = useMemo(() => parseBulkInput(rawInput), [rawInput]);
+  const items = useMemo(() => parsed.items.slice(0, MAX_ITEMS), [parsed.items]);
+  const itemsOverflow = parsed.items.length - items.length;
+
+  const pages = useMemo(() => flattenToPages(items, splitMode), [items, splitMode]);
+  const cappedPages = useMemo(() => pages.slice(0, MAX_PAGES), [pages]);
+  const pagesOverflow = pages.length - cappedPages.length;
+
+  // Fetch stroke data for all unique chars across all words
+  useEffect(() => {
+    const allChars = new Set();
+    items.forEach((it) => {
+      [...it.char].forEach((c) => allChars.add(c));
+    });
+    const need = [...allChars].filter(
+      (c) => c && strokeMap[c] === undefined && !loadingChars.has(c)
+    );
+    if (need.length === 0) return;
+    setLoadingChars((prev) => {
+      const next = new Set(prev);
+      need.forEach((c) => next.add(c));
+      return next;
+    });
+    Promise.all(
+      need.map(async (c) => {
+        const d = await fetchStrokeData(c);
+        return [c, d];
+      })
+    ).then((results) => {
+      setStrokeMap((prev) => {
+        const next = { ...prev };
+        results.forEach(([c, d]) => {
+          next[c] = d;
+        });
+        return next;
+      });
+      setLoadingChars((prev) => {
+        const next = new Set(prev);
+        need.forEach((c) => next.delete(c));
+        return next;
+      });
+    });
+  }, [items]);
+
+  // Missing stroke data warnings (unique)
+  const missingChars = useMemo(() => {
+    const set = new Set();
+    items.forEach((it) => {
+      [...it.char].forEach((c) => {
+        if (strokeMap[c] === null) set.add(c);
+      });
+    });
+    return [...set];
+  }, [items, strokeMap]);
+
+  const downloadPDF = async () => {
+    const pageEls = document.querySelectorAll('[data-practice-page]');
+    if (pageEls.length === 0) return;
+
+    cancelRef.current = false;
+    setProgress({ done: 0, total: pageEls.length, currentChar: '', startedAt: Date.now() });
+    setGenerating(true);
+
+    // Wait two animation frames so the overlay actually paints before we hog the thread
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+    try {
+      const { jsPDF } = window.jspdf;
+      const pdf = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+
+      for (let i = 0; i < pageEls.length; i++) {
+        if (cancelRef.current) {
+          setGenerating(false);
+          return;
+        }
+
+        const pageData = cappedPages[i];
+        const currentChar = pageData?.chars?.join('') || '';
+        setProgress((p) => ({ ...p, done: i, currentChar }));
+
+        // Yield so overlay can update before html2canvas blocks the thread
+        await new Promise((r) => requestAnimationFrame(r));
+
+        const canvas = await html2canvas(pageEls[i], {
+          scale: 1.5,
+          backgroundColor: '#fafaf6',
+          useCORS: true,
+          logging: false,
+          removeContainer: true,
+        });
+
+        if (cancelRef.current) {
+          setGenerating(false);
+          return;
+        }
+
+        const imgData = canvas.toDataURL('image/jpeg', 0.85);
+        if (i > 0) pdf.addPage();
+        // Page is now exactly A4 ratio (CSS height=297mm) so no stretching
+        pdf.addImage(imgData, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
+
+        setProgress((p) => ({ ...p, done: i + 1 }));
+
+        // Yield between pages so progress paints and browser stays responsive
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
+
+      if (cancelRef.current) {
+        setGenerating(false);
+        return;
+      }
+
+      pdf.save(`chinese-practice-${new Date().toISOString().slice(0, 10)}.pdf`);
+    } catch (err) {
+      console.error(err);
+      alert('สร้าง PDF ไม่สำเร็จ: ' + (err?.message || err));
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const cancelGeneration = () => {
+    cancelRef.current = true;
+  };
+
+  const anyLoading = loadingChars.size > 0;
+  const effectiveTrace = Math.min(traceRows, rows);
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <header className="bg-[color:var(--paper)] border-b border-neutral-300">
+        <div className="max-w-[1400px] mx-auto px-6 py-4 flex items-baseline justify-between">
+          <div className="flex items-baseline gap-3">
+            <div className="text-2xl font-semibold tracking-tight">คัดตัวจีน</div>
+            <div className="text-xs mono uppercase tracking-widest text-neutral-500">
+              HSK practice sheet generator · v4
+            </div>
+          </div>
+          <div className="text-xs mono text-neutral-500">
+            米字格 · stroke order · multi-char · pdf
+          </div>
+        </div>
+      </header>
+
+      <div className="flex-1 flex max-w-[1400px] mx-auto w-full">
+        {/* ===== Left: form ===== */}
+        <aside className="w-[480px] flex-shrink-0 border-r border-neutral-300 bg-[color:var(--paper)] p-6 overflow-y-auto sticky top-0 self-start max-h-screen scroll-area">
+
+          {/* Bulk input */}
+          <div className="mb-5">
+            <div className="flex items-baseline justify-between mb-2">
+              <div className="field-label mono">paste words</div>
+              <div className="text-[10px] text-neutral-500 mono">
+                {items.length} คำ → {cappedPages.length} หน้า
+                {itemsOverflow > 0 && ` (เกินคำ ${itemsOverflow})`}
+                {pagesOverflow > 0 && ` (เกินหน้า ${pagesOverflow})`}
+              </div>
+            </div>
+            <textarea
+              className="w-full h-40 px-3 py-2 border border-neutral-300 rounded bg-white text-sm focus:outline-none focus:border-neutral-800 leading-relaxed"
+              value={rawInput}
+              onChange={(e) => setRawInput(e.target.value)}
+              placeholder="爱 (ài) รัก | 毕业 (bì yè) จบการศึกษา | ..."
+              spellCheck={false}
+            />
+            <div className="text-[11px] text-neutral-500 mt-2 leading-relaxed">
+              รูปแบบ: <span className="mono">字 (pinyin) ความหมาย</span> · คั่นด้วย <span className="mono">|</span> หรือขึ้นบรรทัด · คำหลายตัว เช่น 毕业 ใช้ได้ · สูงสุด {MAX_ITEMS} คำ
+            </div>
+            <div className="mt-2 flex gap-2">
+              <button
+                onClick={() => setRawInput('')}
+                className="text-xs text-neutral-500 hover:text-neutral-900 mono"
+              >
+                ล้าง
+              </button>
+              <button
+                onClick={() => setRawInput(DEFAULT_INPUT)}
+                className="text-xs text-neutral-500 hover:text-neutral-900 mono"
+              >
+                ใส่ตัวอย่าง
+              </button>
+            </div>
+          </div>
+
+          {parsed.errors.length > 0 && (
+            <div className="mb-4 p-2 bg-amber-50 border border-amber-300 text-xs text-amber-900 rounded">
+              <div className="font-medium mb-1">⚠ พาร์สไม่ได้ {parsed.errors.length} รายการ:</div>
+              <div className="mono text-[11px] truncate">{parsed.errors.slice(0, 3).join(' · ')}</div>
+            </div>
+          )}
+
+          {missingChars.length > 0 && (
+            <div className="mb-4 p-2 bg-neutral-100 border border-neutral-300 text-xs text-neutral-700 rounded">
+              <div className="font-medium mb-1">ℹ ไม่มีข้อมูลขีดสำหรับ:</div>
+              <div className="text-base" style={{ fontFamily: '"Noto Serif SC", serif' }}>
+                {missingChars.join(' ')}
+              </div>
+              <div className="text-[11px] text-neutral-500 mt-1">(จะแสดงกริดเปล่า)</div>
+            </div>
+          )}
+
+          {/* Split mode */}
+          <div className="mb-5 pt-5 border-t border-neutral-300">
+            <div className="field-label mb-2 mono">multi-char words</div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={() => setSplitMode('char')}
+                className={`px-3 py-2 text-sm border rounded text-left transition-colors ${
+                  splitMode === 'char'
+                    ? 'border-neutral-900 bg-neutral-900 text-[color:var(--paper)]'
+                    : 'border-neutral-300 bg-white hover:border-neutral-500'
+                }`}
+              >
+                <div className="font-medium">แยกหน้า</div>
+                <div className="text-[10px] opacity-70 mt-0.5">毕业 → 2 หน้า</div>
+              </button>
+              <button
+                onClick={() => setSplitMode('word')}
+                className={`px-3 py-2 text-sm border rounded text-left transition-colors ${
+                  splitMode === 'word'
+                    ? 'border-neutral-900 bg-neutral-900 text-[color:var(--paper)]'
+                    : 'border-neutral-300 bg-white hover:border-neutral-500'
+                }`}
+              >
+                <div className="font-medium">รวมหน้าเดียว</div>
+                <div className="text-[10px] opacity-70 mt-0.5">毕业 → 1 หน้า</div>
+              </button>
+            </div>
+          </div>
+
+          {/* Layout */}
+          <div className="mb-5 pt-5 border-t border-neutral-300">
+            <div className="field-label mb-2 mono">layout (ต่อตัว)</div>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="flex flex-col">
+                <span className="text-[11px] text-neutral-600 mb-1">columns</span>
+                <input
+                  type="number"
+                  min="6"
+                  max="14"
+                  value={cols}
+                  onChange={(e) => setCols(Math.max(6, Math.min(14, +e.target.value || 10)))}
+                  className="px-2 py-1.5 border border-neutral-300 rounded bg-white"
+                />
+              </label>
+              <label className="flex flex-col">
+                <span className="text-[11px] text-neutral-600 mb-1">rows</span>
+                <input
+                  type="number"
+                  min="2"
+                  max="14"
+                  value={rows}
+                  onChange={(e) => setRows(Math.max(2, Math.min(14, +e.target.value || 8)))}
+                  className="px-2 py-1.5 border border-neutral-300 rounded bg-white"
+                />
+              </label>
+              <label className="flex flex-col">
+                <span className="text-[11px] text-neutral-600 mb-1">trace rows</span>
+                <input
+                  type="number"
+                  min="0"
+                  max={rows}
+                  value={traceRows}
+                  onChange={(e) => setTraceRows(Math.max(0, Math.min(rows, +e.target.value || 0)))}
+                  className="px-2 py-1.5 border border-neutral-300 rounded bg-white"
+                />
+              </label>
+            </div>
+            <div className="text-[11px] text-neutral-500 mt-2 mono leading-relaxed">
+              ต่อตัว: {rows * cols} ช่อง · trace {effectiveTrace} แถว ({effectiveTrace * cols} ช่อง)
+              {splitMode === 'word' && (
+                <div className="text-amber-700 mt-1">
+                  ⚠ word-mode: กล่องจะเล็กลงตามจำนวนตัวในคำ (auto-fit A4) — ลด rows ถ้าอยากกล่องใหญ่
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Actions */}
+          <div className="mt-5 pt-5 border-t border-neutral-300">
+            {anyLoading && (
+              <div className="text-xs text-neutral-500 mb-2 mono">
+                ⟳ กำลังโหลดข้อมูลขีด {loadingChars.size} ตัว…
+              </div>
+            )}
+            <button
+              onClick={downloadPDF}
+              disabled={generating || cappedPages.length === 0 || anyLoading}
+              className="w-full py-3 bg-[color:var(--ink)] text-[color:var(--paper)] hover:bg-black disabled:opacity-40 disabled:cursor-not-allowed font-medium tracking-wide"
+            >
+              {generating
+                ? `กำลังสร้าง PDF…`
+                : `↓ Download PDF (${cappedPages.length} หน้า)`}
+            </button>
+            <div className="text-[11px] text-neutral-500 mt-2 mono leading-relaxed">
+              A4 · ~{Math.ceil(cappedPages.length * 1.5)} วินาที
+            </div>
+          </div>
+
+          {/* Tips */}
+          <div className="mt-5 pt-5 border-t border-neutral-300 text-xs text-neutral-600 leading-relaxed">
+            <div className="field-label mb-2 mono">tips</div>
+            <ul className="space-y-1 list-disc pl-4">
+              <li>คำหลายตัวเช่น 毕业, 笔记本 รองรับแล้ว</li>
+              <li>แยกหน้า = focus ตัวเดียว · รวมหน้า = ประหยัดกระดาษ</li>
+              <li>อย่าใช้ <span className="mono">|</span> ในความหมาย (เป็นตัวคั่น) — ใช้ comma แทน</li>
+              <li>trace = 0 → ช่องเปล่าทั้งหน้า</li>
+            </ul>
+          </div>
+        </aside>
+
+        {/* ===== Right: preview ===== */}
+        <main className="flex-1 p-8 bg-[#ecebe5] overflow-y-auto scroll-area">
+          {cappedPages.length === 0 ? (
+            <div className="h-full flex items-center justify-center text-neutral-500 text-center">
+              <div>
+                <div className="text-base">วาง/พิมพ์คำจีนทางซ้ายเพื่อดู preview</div>
+                <div className="text-xs mt-2 mono text-neutral-400">
+                  format: 字 (pinyin) ความหมาย | ...
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center">
+              {cappedPages.map((page, i) => (
+                <PracticePage
+                  key={`${page.word}-${page.activeIndex ?? 'w'}-${i}`}
+                  index={i}
+                  total={cappedPages.length}
+                  page={page}
+                  strokeMap={strokeMap}
+                  rows={rows}
+                  cols={cols}
+                  traceRows={effectiveTrace}
+                />
+              ))}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* ===== Progress overlay ===== */}
+      {generating && (
+        <ProgressOverlay
+          done={progress.done}
+          total={progress.total}
+          currentChar={progress.currentChar}
+          startedAt={progress.startedAt}
+          onCancel={cancelGeneration}
+        />
+      )}
+    </div>
+  );
+};
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
